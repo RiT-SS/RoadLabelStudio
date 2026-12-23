@@ -1,110 +1,85 @@
-<div align="center">
+# RoadLabel Studio · 路见
 
-# 路见 · RoadLabel Studio
+道路巡检视频标注工作台。沿时间轴找到病害出现的片段，逐帧核对边界，把同一段里的标签一次写入，再导出复核结果。
 
-**道路巡检视频的 AI 辅助标注与人工复核平台**
+[视频库](#视频库)　 /　 [区间复核](#区间复核)　 /　 [本地运行](#本地运行)　 /　 [部署指南](docs/deployment.md)　 /　 [道路样例](docs/real-examples.md)
 
-`多模态初标` · `逐帧复核` · `分类 Skills` · `时序区间导出` · `模型按需加载`
+![工作台选中纵向裂缝的 34 帧区间，右侧显示七类病害评分与复核备注](docs/images/screenshots/workbench-current.png)
 
-[功能展示](#功能展示) · [样例图](#样例图) · [真实道路样例](#真实道路样例) · [系统架构](#系统架构) · [访问说明](#访问说明)
+**纵向裂缝复核示例**　播放头停在第 110 帧。点击「确认此帧」只保存这一帧，点击「确认选区」则将标签写入第 90 至 123 帧，共 34 帧。
 
-</div>
+## 视频库
 
-RoadLabel Studio 将视频上传、视觉模型初标、人工复核和候选区间导出整合到同一工作台，帮助标注者定位可能存在道路病害的片段。支持本地 **Qwen2.5-VL** 与兼容的 **DeepSeek 视觉 API**。
+![训练库中的四个道路样例，展示批量操作、初标状态和人工复核进度](docs/images/screenshots/library-current.png)
 
-运行实例仅在内部网络开放，不提供对外访问入口。
+| 工作区 | 初标方式 | 复核与交付 |
+| --- | --- | --- |
+| **训练库** | 人工标注，或让视觉模型按采样帧、逐帧给出分类分数 | 修正标签和区间，保留初标依据与人工修改历史 |
+| **生产库** | DTQ 级联推理提出候选区间 | 人工检查、补标，按需导出已确认帧或完整记录 |
 
-![视频上传、AI 初标、人工复核与候选导出](docs/images/workflow.svg)
+按名称、状态筛选视频后，可以沿当前顺序连续复核。再次打开同一部视频，浏览器会恢复上次停留的帧号和播放模式。服务器保存已提交的标注。
 
-## 功能展示
+## 区间复核
 
-| 功能 | 说明 |
-| --- | --- |
-| 视频管理 | 训练库和生产库分开管理，支持搜索、排序、批量处理、出库与恢复 |
-| AI 辅助初标 | 训练库支持抽帧或逐帧分析，生产库可通过外部 DTQ 服务环境生成候选区间 |
-| 任务恢复 | 校验模型输出并自动重试，失败后可继续未完成帧，保留已有标注 |
-| 人工复核 | 正常或逐帧播放，按原片帧号对照去隔行副本，支持区间标注、拆分合并、撤销重做和连续复核 |
-| 数据统计 | 分库查看帧覆盖率、人工复核进度和七类病害分布，在工作台定位漏标帧 |
-| 分类 Skills | 配置纵向裂缝、横向裂缝、块状裂缝、松散、坑槽、波浪拥包、修补的判断规则 |
-| 候选区间导出 | 按类别、置信度阈值和相邻间隔筛选，导出 JSON／CSV |
-| 模型资源管理 | 根据剩余显存并行调度，支持单卡多任务，空闲后释放模型 |
-
-**复核流程：** 定位原始帧 → 查看分类分数与依据 → 检查邻帧并修正 → 确认标注 → 导出候选区间。AI 原始结果与人工修改分别保存。
-
-## 版本记录
-
-- 2026 年 12 月，双视频库、区间编辑和复核统计上线。当前标签页保留复核顺序，每部视频的停留位置和播放模式保存在浏览器本地，已提交的标注保存在服务器。
-- 2026 年 10 月，支持按显存余量并行调度标注任务。
-
-生产库的级联初标由 `studio/cascade.py` 调用独立的 RoadDamageTemporal 环境。`STUDIO_DTQ_ROOT` 指向该项目根目录，默认使用同级目录下的 `RoadDamageTemporal`。运行时需另行准备其 Python 环境、`configs/dtq_inference_v1.json` 和模型权重。
-
-## 样例图
-
-以下为早期版本的操作示例。当前版本使用浅色导航，并在工作台右侧以颜色区分病害类别。
-
-**标注工作台** · 逐帧查看病害类别与置信度，记录复核意见。
-
-![标注工作台：视频画面、逐帧分类分数与人工复核](docs/images/screenshots/annotation-workbench.png)
-
-**候选片段筛选** · 按类别、置信度阈值与连接间隔预览候选区间。
-
-![候选片段筛选：异常时间轴、筛选参数与候选区间](docs/images/screenshots/candidate-filtering.png)
-
-**任务队列** · 查看分析进度与模型状态，继续未完成的标注任务。
-
-![任务队列：模型状态、已保存进度与任务管理](docs/images/screenshots/task-queue.png)
-
-**视频库** · 统一管理巡检视频与标注版本，查看数据规模及复核进度。
-
-![视频库：数据概览、视频列表与复核入口](docs/images/screenshots/video-library.png)
+1. **定位**　用 `←` 和 `→` 逐帧查看。对已生成去隔行副本的视频，可在同一帧切换原片与处理版。
+2. **划段**　按 `I` 标记起点，按 `O` 标记终点。拖动选区边缘微调范围，遇到遮挡时可拆开处理。
+3. **确认**　七类病害独立评分，一帧可以有多个标签。看不清的画面标为「难判」，计入复核进度，导出已确认帧时自动排除。
+4. **查漏**　按 `U` 跳到最早的标注缺口。用完整性检查核对待处理区间，再导出 JSON 或 CSV。
 
 <details>
-<summary><strong>查看更多界面：视频库、AI 配置、候选筛选、Skills 与任务队列</strong></summary>
+<summary><strong>标注类别与统计口径</strong></summary>
 
-以下功能截图使用合成演示视频与预设标签。
+七类病害包括纵向裂缝、横向裂缝、块状裂缝、松散、坑槽、波浪拥包和修补。正常和难判分别记录。
 
-**视频库**
-
-![视频库](docs/images/library.png)
-
-**AI 初标配置**
-
-![模型、抽帧密度与病害策略配置](docs/images/ai-task.png)
-
-**候选区间筛选**
-
-![类别、阈值和相邻合并间隔](docs/images/filters.png)
-
-**分类 Skills**
-
-![分类判断规则与版本管理](docs/images/skills.png)
-
-**任务队列**
-
-![标注任务与模型运行状态](docs/images/queue.png)
+- **标注覆盖率**按待复核、已确认和难判已核的帧数之和除以原片总帧数计算。
+- **人工复核率**只计已确认和难判已核的帧。人工修改优先于当前初标版本。
+- **病害分布**按已确认帧统计，单类分值达到 0.5 即计入该类。多标签帧在病害总数中只计一次。
 
 </details>
 
-## 真实道路样例
+## 本地运行
 
-真实道路裁切样例：裂缝选用带标注的公开道路图像，其余来自 RoadSens-4M 视频，附项目初版观测分数（各类独立取值 `0–1`）。
+需要 Python 3.11 或更新版本，以及可从命令行调用的 FFmpeg 和 ffprobe。在仓库根目录执行以下命令即可启动本机工作台。
 
-| 裂缝 | 铺装破损 |
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python run.py --port 8780
+```
+
+打开 [本机工作台](http://127.0.0.1:8780/)。人工标注可以直接使用 CPU。默认数据目录为 `data/`，可通过 `STUDIO_DATA_DIR` 指定其他位置。
+
+<details>
+<summary><strong>模型接入与工程结构</strong></summary>
+
+| 模块 | 实现 |
 | --- | --- |
-| ![开口清楚的纵向路面裂缝](docs/images/real/cracks-open.jpg) | ![真实铺装缺损与散料](docs/images/real/breakage.jpg) |
-| 裂缝 · 观察纵向开口与分叉 | 剥落／破损 **0.99** · 检查缺损与破碎边缘 |
-| **积水** | **正常对照** |
-| ![真实路面积水](docs/images/real/water.jpg) | ![正常路面上的标线与阴影](docs/images/real/normal.jpg) |
-| 积水 **0.95** · 检查水面及边缘 | 正常 **0.90** · 区分标线、阴影与病害 |
+| [浏览器工作台](static/app.js) | 原生 JavaScript，视频播放、帧定位与时间轴编辑 |
+| [服务端](studio/app.py) | FastAPI 提供视频、任务、复核及导出接口 |
+| [区间编辑](studio/timeline.py) | SQLite 记录区间变更、版本冲突与撤销历史 |
+| [初标队列](studio/worker.py) | 调用视觉模型，保留已完成帧，支持中断续跑 |
+| [模型调度](studio/model_runtime.py) | 按可用显存并行调度任务，空闲时释放实例 |
+| [生产库接入](studio/cascade.py) | 调用独立的 RoadDamageTemporal 运行环境 |
 
-[查看标注流程与样例数据](docs/real-examples.md)。图片来源：[Cracks and Potholes in Road Images](https://data.mendeley.com/datasets/t576ydh9v8/4) 与 [RoadSens-4M](https://figshare.com/articles/dataset/RoadSens-4M_Dataset/30341143/3)，许可 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)。[署名与裁切说明](docs/images/real/ATTRIBUTION.md)。
+训练库可接入本地 Qwen2.5-VL 或兼容的视觉 API。生产库使用 `STUDIO_DTQ_ROOT` 定位 RoadDamageTemporal，默认读取同级目录。运行级联初标需另备该项目的 Python 环境、`configs/dtq_inference_v1.json` 和模型权重。
 
-## 系统架构
+[部署与模型配置](docs/deployment.md) · [配置示例](.env.example) · [测试用例](tests/)
 
-![系统架构：浏览器、API、视频处理、标注队列、视觉模型与候选导出](docs/images/architecture.svg)
+</details>
 
-**技术栈：** FastAPI · SQLite · FFmpeg · 原生 JavaScript · Qwen2.5-VL
+<details>
+<summary><strong>项目记录与早期界面</strong></summary>
 
-## 访问说明
+- **2026 年 12 月**　加入双视频库、区间编辑、连续复核与分库统计。
+- **2026 年 10 月**　加入按显存余量并行调度标注任务的支持。
 
-本项目为合作项目，平台需连接项目内网使用，不提供面向外部的在线预览或操作入口。本仓库仅公开部分源代码，供技术交流与参考。
+[早期工作台](docs/images/screenshots/annotation-workbench.png) · [候选筛选](docs/images/screenshots/candidate-filtering.png) · [任务队列](docs/images/screenshots/task-queue.png) · [演示环境](docs/demo.md)
+
+</details>
+
+---
+
+本仓库公开合作项目的部分源码。团队运行实例仅供内网使用。
+
+截图由当前前端载入公开道路图片和预设演示数据生成。时间轴、分数和进度仅演示交互。图片来自 *Cracks and Potholes in Road Images* 与 *RoadSens-4M*，采用 CC BY 4.0 许可。[作者、原图与裁切说明](docs/images/real/ATTRIBUTION.md)
