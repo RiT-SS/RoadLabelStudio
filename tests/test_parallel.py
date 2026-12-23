@@ -89,7 +89,11 @@ def test_two_jobs_infer_concurrently_on_one_gpu_with_separate_instances(setup, m
     inventory[:] = [dict(index=0, uuid='GPU-0', free_mib=24576)]
     gate = threading.Event()
     entered = []
+    first_dispatch_done = threading.Event()
     def load(slot, cancelled, progress):
+        # Keep the first admission pass independent of loader scheduling.
+        # Otherwise j2 can claim a slot before the deferred j1 retries.
+        assert first_dispatch_done.wait(4)
         with runtime.lock:
             inventory[0]['free_mib'] -= 7168
             slot.status = 'ready'
@@ -102,6 +106,7 @@ def test_two_jobs_infer_concurrently_on_one_gpu_with_separate_instances(setup, m
     monkeypatch.setattr('studio.worker.infer', prediction)
     try:
         worker.dispatch()
+        first_dispatch_done.set()
         wait_for(lambda: len(entered) >= 1)
         worker.retry_after.clear()
         worker.dispatch()
@@ -119,6 +124,7 @@ def test_two_jobs_infer_concurrently_on_one_gpu_with_separate_instances(setup, m
             assert tuple(db.execute("SELECT status,done FROM jobs WHERE id='j0'").fetchone()) == ('cancelled', 0)
             assert tuple(db.execute("SELECT status,done FROM jobs WHERE id='j1'").fetchone()) == ('completed', 2)
     finally:
+        first_dispatch_done.set()
         gate.set()
 
 
