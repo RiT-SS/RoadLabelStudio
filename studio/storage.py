@@ -30,6 +30,7 @@ class Store:
               CREATE TABLE IF NOT EXISTS skills(id TEXT PRIMARY KEY, name TEXT NOT NULL, instructions TEXT NOT NULL, enabled INTEGER NOT NULL, revision INTEGER NOT NULL);
               CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, expires REAL NOT NULL);
               CREATE TABLE IF NOT EXISTS presence(token_hash TEXT NOT NULL, tab_id TEXT NOT NULL, last_seen REAL NOT NULL, PRIMARY KEY(token_hash,tab_id));
+              CREATE TABLE IF NOT EXISTS temporal_intervals(video_id TEXT NOT NULL REFERENCES videos(id), candidate_index INTEGER NOT NULL, start_s REAL NOT NULL, end_s REAL NOT NULL, state TEXT NOT NULL, runs TEXT NOT NULL, note TEXT NOT NULL, updated TEXT NOT NULL, actor TEXT NOT NULL, PRIMARY KEY(video_id,candidate_index));
               CREATE INDEX IF NOT EXISTS jobs_video ON jobs(video_id,created);
               CREATE UNIQUE INDEX IF NOT EXISTS one_active_job ON jobs(video_id) WHERE status IN ('queued','running','cancelling');
             ''')

@@ -10,6 +10,43 @@ from studio.worker import infer, sampled_indices
 
 HEADERS={'X-Studio-Request':'1'}
 
+
+def test_statistics_current_version_and_library(client):
+    from studio.domain import DTQ_KEYS
+
+    def stats(library):
+        return client.get('/api/statistics', params={'library': library}).json()
+
+    assert stats('training')['statuses']['pending'] == 1
+    assert stats('production')['frames'] == 0
+    assert client.get('/api/statistics?library=archive').status_code == 422
+    scores = dict.fromkeys(DTQ_KEYS, 0)
+    with client.app.state.store.db() as db:
+        db.execute("UPDATE videos SET meta=json_set(meta,'$.taxonomy','dtq-v1')")
+        for i, status, labels in [
+            (0, 'confirmed', {'unclear_visibility': .5}),
+            (1, 'confirmed', {'pothole': .5, 'repair': .8}),
+            (2, 'rejected', {}), (3, 'pending', {}),
+        ]:
+            db.execute('INSERT INTO edits VALUES(?,?,?,?,?,?,?,?)',
+                       ('v', i, encode(scores | labels), '', status, 1, now(), 'human'))
+        for library, removed in [('production', 0), ('archive', 0), ('training', 1)]:
+            meta = {'library': library, 'removed': removed, 'frame_count': 3}
+            db.execute('INSERT INTO videos VALUES(?,?,?,?,?)', (library, library, encode(meta), now(), None))
+        db.execute("INSERT INTO observations VALUES('original',4,?,'','v4_inferred')",
+                   (encode(scores | {'normal': 1}),))
+    result = stats('training')
+    assert result['frames'] == 5 and result['progress']['partial'] == 1
+    assert result['statuses'] == dict(confirmed=1, ignored=1, rejected=1, pending=1, missing=1)
+    assert result['positive'] == 1 and sum(result['classes'].values()) == 2
+    assert stats('production')['frames'] == 3
+    with client.app.state.store.db() as db:
+        db.execute("UPDATE observations SET kind='v4_observed' WHERE frame_index=4")
+    assert stats('training')['statuses']['pending'] == 2
+    with client.app.state.store.db() as db:
+        db.execute("UPDATE videos SET active_run=NULL WHERE id='v'")
+    assert stats('training') == result
+
 @pytest.fixture
 def client(tmp_path,monkeypatch):
     monkeypatch.delenv('STUDIO_PASSWORD',raising=False)
@@ -336,3 +373,220 @@ def test_delete_protects_import_and_handles_missing_or_last_version(client,monke
         db.execute('UPDATE videos SET active_run=? WHERE id=?',(job_id,'v'))
     assert client.delete('/api/jobs/'+job_id,headers=HEADERS).status_code==200
     assert client.app.state.store.video('v')['active_run'] is None
+
+
+def test_review_range_inclusive_preserves_original_and_is_atomic(client):
+    url = '/api/videos/v/review-range'
+    scores = dict.fromkeys(KEYS, 0) | {'normal': .65, 'surface_breakage': .4, 'irregular_repair': .4}
+    body = dict(start_frame=1, end_frame=3, expected_revisions=[0, 0, 0], scores=scores, note='range')
+    assert client.put(url, json=body, headers=HEADERS).json()['count'] == 3
+    result = client.get('/api/videos/v/export').json()
+    rows = result['observations']
+    assert [row['frame_index'] for row in rows] == [1, 2, 3]
+    assert all(row['scores'] == scores and row['status'] == 'confirmed' for row in rows)
+    assert rows[0]['ai_scores']['crack'] == .9
+    assert len(result['human_edit_history']) == 3
+    assert client.put(url, json=body | dict(end_frame=5), headers=HEADERS).status_code == 400
+    assert client.put(url, json=body | dict(start_frame=4), headers=HEADERS).status_code == 400
+    assert client.put(url, json=body | dict(end_frame=2), headers=HEADERS).status_code == 400
+    stale = body | dict(expected_revisions=[1, 1, 0], note='conflict')
+    assert client.put(url, json=stale, headers=HEADERS).status_code == 409
+    assert client.get('/api/videos/v/observations').json() == rows
+    full = body | dict(start_frame=0, end_frame=4, expected_revisions=[0, 1, 1, 1, 0])
+    assert client.put(url, json=full, headers=HEADERS).json()['count'] == 5
+    assert [r['revision'] for r in client.get('/api/videos/v/observations').json()] == [1, 2, 2, 2, 1]
+
+
+def test_libraries_and_cascade_review(client, monkeypatch):
+    from studio import cascade
+    from studio.worker import Worker
+
+    monkeypatch.setattr(cascade, 'available', lambda: True)
+    monkeypatch.setenv('QWEN_BASE_URL', 'http://localhost:9999')
+    assert client.get('/api/videos?library=training').json()[0]['library'] == 'training'
+    assert client.get('/api/videos?library=production').json() == []
+    assert client.post('/api/videos/v/cascade', headers=HEADERS).status_code == 409
+    assert client.put('/api/videos/v/library?library=production', headers=HEADERS).status_code == 200
+    assert client.get('/api/videos?library=training').json() == []
+    assert client.get('/api/videos/v').json()['library'] == 'production'
+    assert client.post('/api/videos/v/jobs', json={'provider':'qwen','skill_ids':['crack']}, headers=HEADERS).status_code == 409
+    job_id = client.post('/api/videos/v/cascade', headers=HEADERS).json()['id']
+    assert client.put('/api/videos/v/library?library=training', headers=HEADERS).status_code == 409
+    result = dict(intervals=[dict(start_s=.1, end_s=.3, fallback=True)], missing=1)
+    monkeypatch.setattr(cascade, 'predict', lambda *args: result)
+    store = client.app.state.store
+    with store.db() as db:
+        db.execute("UPDATE jobs SET status='running' WHERE id=?", (job_id,))
+        job = dict(db.execute('SELECT * FROM jobs WHERE id=?', (job_id,)).fetchone())
+    Worker(store).run(dict(job, device='cpu'))
+    assert client.get('/api/videos?library=production').json()[0]['cut_count'] == 1
+    assert client.get('/api/videos/v/observations').json() == []
+    assert client.put('/api/videos/v/frames/2/review',json=payload(),headers=HEADERS).status_code == 200
+    export = client.get('/api/videos/v/export').json()
+    assert export['cascade'] == result
+    delivery = client.get('/api/videos/v/export?confirmed_only=true').json()
+    assert [r['frame_index'] for r in delivery['observations']] == [2]
+    assert not delivery['candidates'] and 'runs' not in delivery and 'cascade' not in delivery
+    assert len(client.get('/api/jobs?video_id=v').json()) == 2
+    assert export['observations'][0]['kind'] == 'human'
+    assert client.put('/api/videos/v/library?library=training', headers=HEADERS).status_code == 200
+    assert client.get('/api/videos/v/observations?run_id=original').json()[0]['scores']['crack'] == .9
+
+
+def test_batch_removal_is_atomic_and_reversible(client):
+    def batch(action, ids, library='training'):
+        return client.post('/api/library/batch', headers=HEADERS,
+                           json={'library': library, 'action': action, 'ids': ids})
+
+    assert batch('remove', ['v'], 'production').status_code == 409
+    assert batch('remove', ['v', 'missing']).status_code == 404
+    assert len(client.get('/api/videos').json()) == 1
+    assert batch('remove', ['v', 'v']).json() == {'changed': 1}
+    assert client.get('/api/videos').json() == []
+    assert client.get('/api/videos?removed=true').json()[0]['id'] == 'v'
+    assert batch('restore', ['v']).status_code == 200
+    assert client.get('/api/videos').json()[0]['annotated'] == 1
+    assert batch('process', ['v']).json() == {'changed': 1}
+    assert batch('process', ['v']).json() == {'changed': 0}
+    assert batch('remove', ['v']).status_code == 409
+
+
+def test_dtq_range_ignore_and_delivery(client, monkeypatch):
+    from studio.domain import DTQ_KEYS
+    from studio.worker import parse_prediction, ModelOutputError
+    store = client.app.state.store
+    meta = store.video('v')['meta'] | {'library': 'training', 'taxonomy': 'dtq-v1'}
+    with store.db() as db:
+        db.execute('INSERT INTO videos VALUES(?,?,?,?,NULL)', ('dtq', 'DTQ', encode(meta), now()))
+    base = '/api/videos/dtq'
+    assert client.put(base+'/frames/0/review', headers=HEADERS, json=payload()).status_code == 422
+    skills = client.get('/api/skills?taxonomy=dtq-v1').json()
+    assert [s['id'] for s in skills] == DTQ_KEYS[:7]
+    crack = dict.fromkeys(DTQ_KEYS, 0) | {'longitudinal_crack': 1}
+    unclear = dict.fromkeys(DTQ_KEYS, 0) | {'unclear_visibility': 1}
+    assert parse_prediction(encode({'scores': crack}), DTQ_KEYS[:7]).scores == crack
+    with pytest.raises(ModelOutputError):
+        parse_prediction(encode({'scores': payload()['scores']}), DTQ_KEYS[:7])
+    for i in (0, 3):
+        assert client.put(base+f'/frames/{i}/review', headers=HEADERS,
+                          json=payload(scores=crack)).status_code == 200
+    body = dict(start_frame=1, end_frame=2, expected_revisions=[0, 0], scores=unclear)
+    assert client.put(base+'/review-range', headers=HEADERS, json=body).status_code == 200
+    result = client.get(base+'/export?gap=1&keep_unknown=false').json()
+    assert [r['stage1_target'] for r in result['observations']] == [1, -1, -1, 1]
+    assert [r['ignore'] for r in result['observations']] == [False, True, True, False]
+    assert [(c['start_s'], c['end_s']) for c in result['candidates']] == [(0, .1), (.3, .4)]
+    assert 'ignore' in client.get(base+'/export?format=csv').text.splitlines()[0]
+    delivery = client.get(base+'/export?confirmed_only=true').json()
+    assert [r['frame_index'] for r in delivery['observations']] == [0, 3]
+    assert 'crack' in client.get('/api/videos/v/export').json()['class_names']
+    monkeypatch.setenv('QWEN_BASE_URL', 'http://localhost:1234')
+    job = client.post(base+'/jobs', headers=HEADERS, json={'provider':'qwen','skill_ids':['longitudinal_crack']})
+    assert job.status_code == 200, job.text
+    with store.db() as db:
+        config = json.loads(db.execute('SELECT config FROM jobs WHERE id=?', (job.json()['id'],)).fetchone()[0])
+    assert 'longitudinal_crack' in config['prompt'] and 'foreign_object' not in config['prompt']
+
+
+def test_batch_training_preview_and_replay(client, monkeypatch):
+    monkeypatch.setenv('QWEN_BASE_URL', 'http://localhost:1234')
+    store = client.app.state.store
+    meta = store.video('v')['meta'] | {'library':'training', 'taxonomy':'dtq-v1'}
+    with store.db() as db:
+        for name in ['one', 'two', 'long']:
+            current = meta if name != 'long' else meta | {'pts': list(range(10001))}
+            db.execute('INSERT INTO videos VALUES(?,?,?,?,NULL)', (name,name,encode(current),now()))
+    body = {'library':'training', 'ids':['v','one','one','two','long'],
+            'settings':{'provider':'qwen','skill_ids':['repair'],'sampling':'every_frame'}}
+    def submit(**changes):
+        return client.post('/api/jobs/batch', headers=HEADERS, json=body | changes)
+
+    plan = submit().json()
+    assert (plan['count'],plan['frames']) == (2,10)
+    assert [s['name'] for s in plan['skipped']] == ['Test video','long']
+    assert len(client.get('/api/jobs').json()) == 1
+    changed = body['settings'] | {'skill_ids':['pothole']}
+    assert submit(settings=changed, confirmation=plan['confirmation']).status_code == 409
+    assert len(client.get('/api/jobs').json()) == 1
+    result = submit(confirmation=plan['confirmation']).json()
+    assert result['count'] == 2
+    assert submit(confirmation=plan['confirmation']).status_code == 409
+    jobs = [j for j in client.get('/api/jobs').json() if j['status']=='queued']
+    assert len(jobs)==2 and all(j['config']['batch_id']==result['batch_id'] for j in jobs)
+    assert submit().json()['count'] == 0
+    assert submit(ids=['one','missing']).status_code == 404
+
+
+def test_production_batch_large_queue(client, monkeypatch):
+    from studio import cascade
+    from studio.worker import Worker
+    monkeypatch.setattr(cascade, 'available', lambda:True)
+    store = client.app.state.store
+    meta = store.video('v')['meta'] | {'library':'production', 'taxonomy':'dtq-v1'}
+    ids = [f'prod-{i}' for i in range(305)]
+    with store.db() as db:
+        db.executemany('INSERT INTO videos VALUES(?,?,?,?,NULL)',
+                       [(name,name,encode(meta),now()) for name in ids])
+    def submit(**changes):
+        return client.post('/api/jobs/batch', headers=HEADERS,
+                           json={'library':'production','ids':ids} | changes)
+
+    assert submit(ids=ids+['v']).status_code == 409
+    plan = submit().json()
+    assert plan['count'] == 305
+    assert submit(confirmation=plan['confirmation']).status_code == 200
+    jobs = [j for j in client.get('/api/jobs').json() if j['config']['provider']=='dtq']
+    assert len(jobs)==305
+    probes = []
+    monkeypatch.setattr(cascade, 'device', lambda: probes.append(1))
+    worker = Worker(store)
+    worker.dispatch()
+    worker.dispatch()
+    assert len(probes)==1
+    with store.db() as db:
+        db.execute("UPDATE jobs SET status='completed' WHERE video_id=?", (ids[0],))
+        db.execute("UPDATE videos SET active_run=(SELECT id FROM jobs WHERE video_id=?) WHERE id=?",
+                   (ids[0], ids[0]))
+    assert submit().json()['count']==0
+    assert submit(include_existing=True).json()['count']==1
+
+
+def test_timeline_layers_conflicts_and_history(client):
+    url = '/api/videos/v'
+    def view():
+        return client.get(url+'/timeline').json()
+    def change(action, **body):
+        return client.post(url+'/timeline',headers=HEADERS,
+                           json={'version':view()['version'],'action':action,**body})
+    def pieces():
+        return [(s['start'],s['end']) for s in view()['segments']]
+
+    assert client.put(url+'/frames/1/review',json=payload(note='under'),headers=HEADERS).status_code==200
+    old = view()['version']
+    body = dict(start_frame=1,end_frame=4,expected_revisions=[1,0,0,0],
+                scores=payload()['scores'],note='top')
+    assert client.put(url+'/review-range',headers=HEADERS,json=body).status_code==200
+    assert change('undo',version=old).status_code==409
+    assert change('split',start=1,end=4,at=3).status_code==200
+    assert pieces()==[(1,2),(3,4)]
+    assert client.get(url+'/export').json()['manual_segments']==view()['segments']
+    assert change('merge',start=1,end=2).status_code==200
+    assert pieces()==[(1,4)]
+    assert change('resize',start=1,end=4,new_start=2,new_end=3).status_code==200
+    assert pieces()==[(1,1),(2,3)]
+    assert view()['rows'][0]['note']=='under'
+    assert change('merge',start=1,end=1).status_code==400
+    assert change('resize',start=2,end=3,new_start=0,new_end=3).status_code==409
+    assert change('resize',start=2,end=3,new_start=2,new_end=4).status_code==200
+    assert pieces()==[(1,1),(2,4)]
+    for expected in [[(1,1),(2,3)],[(1,4)],[(1,2),(3,4)],[(1,4)],[(1,1)],[]]:
+        assert change('undo').status_code==200
+        assert pieces()==expected
+    assert view()['rows'][0]['scores']['crack']==.9
+    assert view()['rows'][0]['revision']==0
+    for _ in range(6):
+        assert change('redo').status_code==200
+    assert pieces()==[(1,1),(2,4)]
+    assert change('undo').status_code==200
+    assert client.put(url+'/frames/0/review',json=payload(),headers=HEADERS).status_code==200
+    assert change('redo').status_code==409

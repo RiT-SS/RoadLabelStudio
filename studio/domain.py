@@ -19,18 +19,48 @@ RULES = [
     '寻找通行路面内的枝叶、垃圾、砖块及其他障碍物。明确位于路外的物体、正常行人车辆不计入此类。',
 ]
 
+DTQ_CLASSES = {
+    'longitudinal_crack': '纵向裂缝', 'transverse_crack': '横向裂缝',
+    'block_crack': '块状裂缝', 'raveling': '松散', 'pothole': '坑槽',
+    'corrugation': '波浪拥包', 'repair': '修补',
+    'normal': '正常', 'unclear_visibility': '难判',
+}
+DTQ_RULES = [
+    '根据车道走向和透视判断沿行车方向延伸的裂缝。排除标线破损和普通施工缝。',
+    '根据道路走向识别横穿行车方向的路面裂缝。排除喷漆、接缝和阴影。',
+    '多条裂缝相交形成可辨的块状分割。排除规则施工分缝。',
+    '识别路表集料脱落、松散和粗糙破损。均匀路面纹理、浮土和散落杂物不计。',
+    '识别路面材料缺失形成的坑槽，需见坑缘或凹陷证据，排除阴影和积水。',
+    '识别路面连续波浪起伏或局部推挤隆起，不能仅凭视角变化判断。',
+    '有明确施作痕迹的补丁、修复带及灌缝均计入修补。仅有色差或水渍时证据不足。',
+]
+DTQ_KEYS = list(DTQ_CLASSES)
+
+
+def video_classes(meta):
+    return DTQ_CLASSES if meta.get('taxonomy') == 'dtq-v1' else CLASSES
+
+
+def confirmed_unclear(row):
+    return (row and row['status'] == 'confirmed' and
+            'block_crack' in row['scores'] and row['scores']['unclear_visibility'] >= .5)
+
+
 class Scores(BaseModel):
     scores: dict[str, float]
     note: str = Field(default='', max_length=4000)
 
     @model_validator(mode='after')
     def check(self):
-        if set(self.scores) != set(KEYS):
+        if self.scores.keys() not in (CLASSES.keys(), DTQ_CLASSES.keys()):
             raise ValueError('每帧必须包含全部 9 类的独立置信度')
         if any(not math.isfinite(x) or not 0 <= x <= 1 for x in self.scores.values()):
             raise ValueError('置信度必须是 0～1 的有限数值')
-        if self.scores['normal'] >= .5 and max(self.scores[k] for k in KEYS if k != 'normal') >= .5:
+        if self.scores['normal'] >= .5 and max(v for k, v in self.scores.items() if k != 'normal') >= .5:
             raise ValueError('正常不能同时与较确定的异常或看不清并存')
+        if 'block_crack' in self.scores and self.scores['unclear_visibility'] >= .5:
+            if any(v >= .5 for k, v in self.scores.items() if k != 'unclear_visibility'):
+                raise ValueError('难判与明确病害不能同时达到 0.5')
         return self
 
 class ReviewEdit(Scores):
@@ -56,18 +86,23 @@ def candidates(pts, duration, rows, selected, threshold=.8, gap=.2, keep_unknown
     """
     lookup = {r['frame_index']: r for r in rows}
     spans = []
+    blocked = False
     for i, start in enumerate(pts):
         end = pts[i+1] if i+1 < len(pts) else duration
         row = lookup.get(i)
+        if confirmed_unclear(row):
+            blocked = True
+            continue
         unknown = row is None or row['status'] == 'rejected'
         if row and not unknown:
             scores = row['scores']
             unknown = scores['unclear_visibility'] >= .5 or max(scores.values()) == 0
         positive = row is not None and row['status'] != 'rejected' and any(row['scores'][k] >= threshold for k in selected)
         if positive or (keep_unknown and unknown):
-            if spans and start - spans[-1]['end_s'] <= gap + 1e-9:
+            if spans and not blocked and start - spans[-1]['end_s'] <= gap + 1e-9:
                 spans[-1]['end_s'] = end
                 spans[-1]['contains_unassessed'] |= unknown
             else:
                 spans.append({'start_s': start, 'end_s': end, 'contains_unassessed': unknown})
+            blocked = False
     return spans

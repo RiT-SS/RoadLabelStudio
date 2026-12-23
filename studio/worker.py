@@ -8,7 +8,8 @@ import time
 import uuid
 import httpx
 from pydantic import ValidationError
-from .domain import CLASSES, KEYS, Scores
+from . import cascade
+from .domain import CLASSES, KEYS, DTQ_CLASSES, DTQ_KEYS, Scores
 from .model_runtime import CapacityUnavailable
 from .media import frame
 from .storage import encode, now
@@ -19,14 +20,14 @@ def providers():
         'qwen': {'name': 'Qwen-VL · 本地推理', 'model': os.getenv('QWEN_MODEL', 'Qwen2.5-VL-3B-Instruct'), 'url': os.getenv('QWEN_BASE_URL', ''), 'key': os.getenv('QWEN_API_KEY', ''), 'configured': bool(os.getenv('QWEN_BASE_URL')), 'external': False},
     }
 
-def prompt(skills):
+def prompt(skills, classes=CLASSES):
     rules = '\n'.join(f'【{s["name"]}】{s["instructions"]}' for s in skills)
     return ('你是一名道路巡检视频初标助手，只分析给定帧的可见证据，优先保留可能的异常。'
             '路段背景与异常独立；不要从道路背景、车辆颠簸推断病害。'
             '每类单独给出 0～1 置信度，不归一化，不宣称统计校准。'
             '画面看不清不能标为正常。正常>=0.5 时其他类别必须<0.5。'
             '仅输出 JSON 对象，含 scores（必须包含以下全部英文键）、note（中文可见证据）。'
-            f'类别映射：{encode(CLASSES)}。未启用的异常类别给 0。当前启用规则：\n{rules}')
+            f'类别映射：{encode(classes)}。未启用的异常类别给 0。当前启用规则：\n{rules}')
 
 class ModelOutputError(ValueError):
     """An invalid prediction; never converted into an observation."""
@@ -36,12 +37,23 @@ class InferenceCancelled(Exception):
     pass
 
 
-def output_contract():
+def prediction_keys(enabled_keys):
+    if enabled_keys and set(enabled_keys).issubset(DTQ_KEYS[:7]):
+        return DTQ_KEYS
+    return KEYS
+
+
+def output_contract(enabled_keys=None):
+    keys = prediction_keys(enabled_keys)
+    unclear = ('镜头离开路面、模糊遮挡或无法确认病害时，unclear_visibility 给 1，其他项给 0。'
+               '只把路面清楚且无七类病害的帧视为正常。标线涂料损伤、调查喷漆本身不计病害。'
+               if keys == DTQ_KEYS else
+               'unclear_visibility 只表示遮挡、模糊或过暗导致道路不可辨认，不表示对病害类别拿不准。')
     return ('输出要求：只返回一个 JSON 对象，不要解释或 Markdown。'
-            '顶层仅含 scores 和 note；scores 的键必须是：' + ', '.join(KEYS) + '。'
+            '顶层仅含 scores 和 note；scores 的键必须是：' + ', '.join(keys) + '。'
             '所有分数必须是 0 到 1 的数值，note 用一句简短中文描述可见证据。'
             '正常与看不清、异常不能同时达到 0.5：如果任何其他类别 >=0.5，normal 必须 <0.5。'
-            'unclear_visibility 只表示遮挡、模糊或过暗导致道路不可辨认，不表示对病害类别拿不准。'
+            + unclear +
             '看不清时 normal 应为 0；画面清楚且正常时 unclear_visibility 应为 0。')
 
 
@@ -65,13 +77,16 @@ def parse_prediction(content, enabled_keys=None):
     except ValidationError as exc:
         reason = exc.errors(include_input=False)[0]['msg'].removeprefix('Value error, ')
         raise ModelOutputError(reason) from exc
-    if enabled_keys is not None and any(prediction.scores[k] > 0 for k in KEYS[:7] if k not in enabled_keys):
+    keys = prediction_keys(enabled_keys)
+    if prediction.scores.keys() != set(keys):
+        raise ModelOutputError('模型返回的类别与任务规范不匹配')
+    if enabled_keys is not None and any(prediction.scores[k] > 0 for k in keys[:7] if k not in enabled_keys):
         raise ModelOutputError('未启用的异常类别必须输出 0')
     return prediction
 
 
 def infer(client, provider, instruction, image, enabled_keys=None, on_retry=None, cancelled=None):
-    base_instruction = instruction + '\n\n' + output_contract()
+    base_instruction = instruction + '\n\n' + output_contract(enabled_keys)
     payload = {
         'model': provider['model'], 'temperature': 0, 'max_tokens': 1200,
         'messages': [{'role': 'user', 'content': [
@@ -133,6 +148,7 @@ class Worker:
         self.thread = None
         self.tasks = {}
         self.retry_after = {}
+        self.dtq_retry_at = 0
 
     def start(self):
         with self.store.db() as db:
@@ -166,7 +182,8 @@ class Worker:
             if job['id'] in self.tasks:
                 continue
             if len(self.tasks) >= self.max_concurrent:
-                self._waiting(job['id'], 'waiting_slot')
+                if job['stage'] != 'waiting_slot':
+                    self._waiting(job['id'], 'waiting_slot')
                 continue
             if self.retry_after.get(job['id'], 0) > time.monotonic():
                 continue
@@ -175,9 +192,22 @@ class Worker:
             lane = 'managed_qwen' if managed else config.get('provider')
             # External services retain one request stream per provider; local slots are independent.
             if not managed and any(existing_lane == lane for _, existing_lane in self.tasks.values()):
-                self._waiting(job['id'], 'waiting_slot')
+                if job['stage'] != 'waiting_slot':
+                    self._waiting(job['id'], 'waiting_slot')
                 continue
             slot = None
+            gpu = None
+            if lane == 'dtq':
+                # All DTQ videos share the same device pool. Probe once per
+                # cooldown, even when hundreds of videos are waiting.
+                if time.monotonic() >= self.dtq_retry_at:
+                    gpu = cascade.device()
+                    if not gpu:
+                        self.dtq_retry_at = time.monotonic() + 10
+                if not gpu:
+                    if job['stage'] != 'waiting_resources':
+                        self._waiting(job['id'], 'waiting_resources')
+                    continue
             try:
                 if managed:
                     provider = {**providers()['qwen'], **config['provider_snapshot']}
@@ -187,6 +217,9 @@ class Worker:
                         self.retry_after[job['id']] = time.monotonic() + 10
                         continue
                 execution = {'gpus':slot.gpus, 'instance_id':slot.id} if slot else {}
+                if gpu:
+                    execution = {'device': gpu}
+                    job['device'] = gpu
                 with self.store.db() as db:
                     db.execute('BEGIN IMMEDIATE')
                     claimed = db.execute("UPDATE jobs SET status='running', stage=?, execution=?, error='', updated=? WHERE id=? AND status='queued'",
@@ -220,11 +253,34 @@ class Worker:
             row = db.execute('SELECT status FROM jobs WHERE id=?', (job_id,)).fetchone()
         return 'cancelled' if row and row['status'] == 'cancelling' else 'interrupted' if self.stop.is_set() else 'cancelled'
 
+    def run_cascade(self, job, config):
+        def cancelled():
+            with self.store.db() as db:
+                row = db.execute('SELECT status FROM jobs WHERE id=?', (job['id'],)).fetchone()
+            return self.stop.is_set() or not row or row['status'] != 'running'
+
+        video = self.store.video(job['video_id'])
+        result = cascade.predict(video['meta'], self.store.root, job['device'], cancelled)
+        if result is None or cancelled():
+            raise InferenceCancelled()
+        with self.store.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            config['result'] = result
+            updated = db.execute(
+                "UPDATE jobs SET config=?,done=1,status='completed',stage='',updated=? WHERE id=? AND status='running'",
+                (encode(config), now(), job['id'])).rowcount
+            if not updated:
+                raise InferenceCancelled()
+            db.execute('UPDATE videos SET active_run=? WHERE id=?', (job['id'], job['video_id']))
+
     def run(self, job, slot=None):
         failed_index = None
         broken = pressure = False
         try:
             config = json.loads(job['config'])
+            if config['provider'] == 'dtq':
+                self.run_cascade(job, config)
+                return
             provider = {**providers()[config['provider']], **config['provider_snapshot']}
             if not provider['configured']:
                 raise ValueError('模型尚未配置')
